@@ -23,15 +23,40 @@ Caddy 侧同时用 `protocols h1 h2` 关掉了 HTTP/3 —— QUIC 走 UDP/443、
 
 当tls密钥协商结束(ChangeCipherSpec)，开始进入加密通信后
 
-如果使用AEAD算法(这也是推荐算法)
+如果使用 AES-GCM（TLS 1.2），nonce 由两段拼成：
 
-1. 那么使用sequence number(64bit)作为nonce
-1. sequence number也会发送，作为Record数据的前8个字节
-1. sequence number必须从0开始
+```
+nonce = salt(4B, 握手派生) || explicit_nonce(8B, 记录里明文携带)
+```
 
-由于OpenSSL的sequence number没有从0开始，导致其可以轻松被识别
+关键点：**这 8 字节 explicit_nonce 由发送方自己选**。RFC 5288 只要求它在同一密钥下不重复，
+并没有要求它等于序列号；而 RFC 5246 里“序列号必须从 0 开始”说的是**隐式序列号**（只进 AAD），
+与记录里这 8 字节是两个不同的字段，两条规定不冲突。
+
+各家实现的选择不同，本机实测：
+
+| 客户端 | explicit_nonce（首条加密记录） |
+|---|---|
+| OpenSSL（python / curl） | **随机 8 字节**，每次连接都不同 |
+| Go crypto/tls | **等于序列号** → `0000000000000000` |
+
+于是“首条加密记录的前 8 字节是否全零”就成了一个稳定判据：OpenSSL 走随机，
+几乎必然非零（漏判概率 2⁻⁶⁴）；Go/Chrome 走序列号，首条恒为零。
+
+> 早期版本把原因写成“OpenSSL 的 sequence number 没有从 0 开始”，这个描述不准确：
+> OpenSSL 并没有违反 RFC 5246，它只是没有把序列号用作 explicit_nonce。
 
 <https://www.rfc-editor.org/rfc/rfc5246#page-19>
+
+### 适用范围（重要）
+
+这个判据只对 **TLS 1.2 + AES-GCM** 成立：
+
+- TLS 1.3 的 nonce 由 `IV XOR seq` 派生、不随记录发送（RFC 8446 §5.3）；
+- TLS 1.2 的 **ChaCha20-Poly1305（RFC 7905）同样没有显式 nonce**，记录前 8 字节直接就是密文。
+
+早期实现没有区分这两点：ChaCha20 连接的前 8 字节是随机密文，几乎必然非零，会被误判成 OpenSSL。
+现在按**协商版本 + 协商套件**判定，不适用时输出「无法判定」，不猜。
 
 > Each connection state contains a sequence number, which is
 > maintained separately for read and write states.  The sequence
@@ -42,6 +67,41 @@ Caddy 侧同时用 `protocols h1 h2` 关掉了 HTTP/3 —— QUIC 走 UDP/443、
 > renegotiate instead.  A sequence number is incremented after each
 > record: specifically, the first record transmitted under a
 > particular connection state MUST use sequence number 0.
+
+## TLS 1.3 与 GREASE
+
+上面的判据依赖 TLS 1.2 的**显式 nonce**。TLS 1.3 的 per-record nonce 由
+HKDF 派生的 IV 与序列号异或得到、**不随记录发送**（RFC 8446 §5.3），且所有
+加密记录外层统一是 `application_data`，密文侧没有任何可判定字段。
+
+因此 1.3 下改看 ClientHello 明文，只保留一条判据：**GREASE**。
+浏览器（Chrome / Edge / Firefox / Safari）都会发 GREASE；curl(OpenSSL)、Go、
+Java 都不发——一个比特就能分出"像不像浏览器"。
+
+```
+$ curl -sk https://whatssl.guage.cool/
+==================================================
+  检测结果: 非 OpenSSL
+==================================================
+...
+--------------------------------------------------
+  TLS 版本: 13    GREASE: 无
+  判定: 非浏览器（curl / 脚本 / Go / Java）
+```
+
+同时支持 TLS 1.2 与 TLS 1.3，没有开关：1.2 走显式 nonce 判据（能说出具体 TLS 库），
+1.3 走 GREASE（只能说"像不像浏览器"）。想拿到精确结论的客户端可以用 `--tls-max 1.2` 连接。
+GREASE 直接写在响应里，不需要额外参数。
+
+实测同一服务的三种栈（均为 TLS 1.3）：
+
+| 客户端 | GREASE |
+|---|---|
+| Windows curl (Schannel) | 无 |
+| Python (OpenSSL 3.5) | 无 |
+| Go crypto/tls | 无 |
+
+精度差别：1.2 能说"这是 OpenSSL"，1.3 只能说"这不像浏览器"。
 
 
 

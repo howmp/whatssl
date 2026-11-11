@@ -11,6 +11,9 @@
 # Test binary, built with `go test -c`
 *.test
 
+# 交叉编译产物（部署用）
+whatssl_linux_*
+
 # Output of the go coverage tool, specifically when used with LiteIDE
 *.out
 

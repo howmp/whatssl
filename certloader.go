@@ -20,7 +20,6 @@ import (
 type fileStamp struct {
 	digest   [sha256.Size]byte
 	certSize int64
-	keySize  int64
 	certMod  time.Time // 仅用于日志
 }
 
@@ -31,18 +30,15 @@ func stampOf(certFile, keyFile string) (fileStamp, error) {
 	if err != nil {
 		return fileStamp{}, err
 	}
+	// 两个文件都要参与摘要：任何一个变了都要重新加载。
 	if err := hashFile(h, certFile); err != nil {
-		return fileStamp{}, err
-	}
-	keyInfo, err := os.Stat(keyFile)
-	if err != nil {
 		return fileStamp{}, err
 	}
 	if err := hashFile(h, keyFile); err != nil {
 		return fileStamp{}, err
 	}
 	copy(stamp.digest[:], h.Sum(nil))
-	stamp.certSize, stamp.keySize, stamp.certMod = certInfo.Size(), keyInfo.Size(), certInfo.ModTime()
+	stamp.certSize, stamp.certMod = certInfo.Size(), certInfo.ModTime()
 	return stamp, nil
 }
 
@@ -140,35 +136,63 @@ func (r *certReloader) getCertificate(*tls.ClientHelloInfo) (*tls.Certificate, e
 	return nil, os.ErrNotExist
 }
 
-func logCertificate(cert *tls.Certificate, stamp fileStamp) {
-	var name, notAfter string
-	if len(cert.Certificate) > 0 && cert.Leaf == nil {
+// leafOf 返回叶子证书。
+//
+// 注意 Go 1.23 起 LoadX509KeyPair 会主动填充 Certificate.Leaf；更早的版本不填。
+// 所以这里不能以 "Leaf == nil" 作为"需要解析"的判据（旧代码正是这么写的，
+// 换用新 Go 编译后就会一直打印"(未解析)"）。
+func leafOf(cert *tls.Certificate) *x509.Certificate {
+	if cert == nil {
+		return nil
+	}
+	if cert.Leaf != nil {
+		return cert.Leaf
+	}
+	if len(cert.Certificate) > 0 {
 		if leaf, err := x509.ParseCertificate(cert.Certificate[0]); err == nil {
-			name, notAfter = leaf.Subject.CommonName, leaf.NotAfter.Format(time.RFC3339)
+			return leaf
 		}
 	}
-	if name == "" {
-		name = "(未解析)"
+	return nil
+}
+
+// describeCertificate 返回日志用的 CN 与到期时间，解析失败时给出明确的占位符。
+func describeCertificate(cert *tls.Certificate) (name, notAfter string) {
+	leaf := leafOf(cert)
+	if leaf == nil {
+		return "(未解析)", "(未知)"
 	}
-	if notAfter == "" {
-		notAfter = "(未知)"
-	}
+	return leaf.Subject.CommonName, leaf.NotAfter.Format(time.RFC3339)
+}
+
+func logCertificate(cert *tls.Certificate, stamp fileStamp) {
+	name, notAfter := describeCertificate(cert)
 	log.Printf("证书已载入: %s  notAfter=%s  crt=%d字节 mtime=%s",
 		name, notAfter, stamp.certSize, stamp.certMod.Format(time.RFC3339))
 }
 
 // logExpiring 在证书剩余有效期不足时告警。
 func (r *certReloader) logExpiring() {
-	cert := r.current.Load()
-	if cert == nil || len(cert.Certificate) == 0 {
-		return
-	}
-	leaf, err := x509.ParseCertificate(cert.Certificate[0])
-	if err != nil {
+	leaf := leafOf(r.current.Load())
+	if leaf == nil {
 		return
 	}
 	if left := time.Until(leaf.NotAfter); left < r.expireWarnBefore {
 		log.Printf("警告: 证书 %s 将在 %s 后过期（剩余 %s），请检查 caddy 的 ACME 续期", leaf.Subject.CommonName,
 			leaf.NotAfter.Format(time.RFC3339), left.Round(time.Hour))
+	}
+}
+
+// warnLoop 每天检查一次证书有效期，快到过期时告警。
+func warnLoop(ctx context.Context, r *certReloader) {
+	ticker := time.NewTicker(24 * time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			r.logExpiring()
+		}
 	}
 }
